@@ -1,0 +1,71 @@
+name: Python checks
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  tests:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Qt Widgets runtime
+        run: python -m pip install --disable-pip-version-check -r requirements-gui.txt
+
+      - name: Compile project modules
+        run: python -m compileall -q core ui daz_manager_qt.py
+
+      - name: Run unit tests
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: python -m unittest discover -s tests -v
+
+      - name: Package project ZIP
+        shell: bash
+        run: |
+          python - <<'PY'
+          import os
+          from pathlib import Path
+          from zipfile import ZIP_DEFLATED, ZipFile
+
+          root = Path.cwd()
+          destination = Path(os.environ["RUNNER_TEMP"]) / "Daz-Manager.zip"
+          excluded = {
+              ".git", "daz_manager_datos", ".venv", "venv",
+              "__pycache__", ".pytest_cache"
+          }
+
+          with ZipFile(destination, "w", compression=ZIP_DEFLATED) as archive:
+              for path in root.rglob("*"):
+                  relative = path.relative_to(root)
+                  if not path.is_file() or any(part in excluded for part in relative.parts):
+                      continue
+                  archive.write(path, relative.as_posix())
+
+          if not destination.is_file() or destination.stat().st_size == 0:
+              raise SystemExit("Project ZIP was not created.")
+          with ZipFile(destination) as archive:
+              names = archive.namelist()
+              if not any(name.startswith(".github/") for name in names):
+                  raise SystemExit("Project ZIP is missing hidden .github files.")
+              if any(name.startswith("daz_manager_datos/") for name in names):
+                  raise SystemExit("Local application data must not be packaged.")
+              if "LICENSE" not in names:
+                  raise SystemExit("Project ZIP is missing LICENSE.")
+          PY
+
+      - name: Upload project ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: Yagih-Daz-Manager-source
+          path: ${{ runner.temp }}/Daz-Manager.zip
+          if-no-files-found: error
