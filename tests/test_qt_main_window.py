@@ -648,6 +648,7 @@ class QtMainWindowTests(unittest.TestCase):
                 window.tabs.setCurrentWidget(window.products_tab)
                 self.assertIs(window.tabs.currentWidget(), window.products_tab)
             finally:
+                self._wait_for_idle(window)
                 window.close()
 
     def test_tabs_are_movable_have_icons_and_keep_handlers_after_reordering(self) -> None:
@@ -739,26 +740,38 @@ class QtMainWindowTests(unittest.TestCase):
             root = Path(folder)
             first = root / "first"
             second = root / "second"
+            data_dir = root / "manager-data"
             first.mkdir()
             second.mkdir()
-            window = DazManagerWindow(library=first, persist_library=False)
-            try:
-                dialog = SettingsDialog(
-                    window, {}, window.lib, on_change_library=window.on_change_lib
-                )
+            with (
+                patch.object(dm, "DATA_DIR", data_dir),
+                patch.object(dm, "CONFIG", data_dir / "config.json"),
+                patch.object(dm, "LIBRARY_DATA_DIR", data_dir),
+                patch.object(dm, "BASELINE", data_dir / "base.json"),
+                patch.object(dm, "PRODUCTS", data_dir / "productos"),
+                patch.object(dm, "QUARANTINE", data_dir / "cuarentena"),
+                patch.object(dm, "INSTALLATIONS", data_dir / "instalaciones"),
+                patch.object(dm, "ASSET_DATABASE", data_dir / "AssetDatabase"),
+                patch.object(dm, "PENDING", data_dir / "carpetas_pendientes.json"),
+            ):
+                window = DazManagerWindow(library=first, persist_library=False)
                 try:
-                    with (
-                        patch.object(window, "_ask_library", return_value=second),
-                        patch.object(window, "confirm", return_value=True),
-                    ):
-                        dialog.change_library_button.click()
-                    self.assertEqual(window.lib, second)
-                    self.assertEqual(dialog.library_path_label.text(), str(second))
+                    dialog = SettingsDialog(
+                        window, {}, window.lib, on_change_library=window.on_change_lib
+                    )
+                    try:
+                        with (
+                            patch.object(window, "_ask_library", return_value=second),
+                            patch.object(window, "confirm", return_value=True),
+                        ):
+                            dialog.change_library_button.click()
+                        self.assertEqual(window.lib, second)
+                        self.assertEqual(dialog.library_path_label.text(), str(second))
+                    finally:
+                        dialog.close()
                 finally:
-                    dialog.close()
-            finally:
-                self._wait_for_idle(window)
-                window.close()
+                    self._wait_for_idle(window)
+                    window.close()
 
     def test_settings_dialog_uses_larger_text_and_uniform_buttons(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
