@@ -1,3 +1,9 @@
+## Corrección del bloqueo de pruebas Qt en CI — 15 de diciembre de 2026
+
+- Se corrige el bloqueo indefinido de `test_saved_tab_order_keeps_each_page_attached_to_its_label` en modo `offscreen` (Windows CI y Linux): ahora espera a que termine el refresco en segundo plano (`_wait_for_idle`) antes de cerrar la ventana, evitando el diálogo modal bloqueante de `closeEvent`.
+- Se aíslan las rutas de datos locales en `test_settings_change_library_updates_dialog_and_window` para que ejecutar la suite nunca escriba en `daz_manager_datos/`.
+- Se añade `timeout-minutes: 10` al job `tests` en `.github/workflows/ci.yml`.
+
 ## Repositorio nuevo limpio «Yagih Daz Manager» — 15 de diciembre de 2026
 
 - El proyecto pasa a llamarse «Yagih Daz Manager» en la interfaz, el lanzador, el README y la documentación; los identificadores internos de datos se mantienen por compatibilidad.
