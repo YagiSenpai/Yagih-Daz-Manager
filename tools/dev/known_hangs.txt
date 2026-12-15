@@ -1,0 +1,5 @@
+# Pruebas que se bloquean en el entorno Linux/offscreen de desarrollo (sin pantalla real).
+# Formato:  id_completo_de_la_prueba   # motivo
+# run_tests.py las ejecuta aparte con un límite corto y las informa como KNOWN-HANG sin
+# fallar la ejecución. La validación definitiva de estas pruebas es la CI de Windows.
+tests.test_qt_main_window.QtMainWindowTests.test_saved_tab_order_keeps_each_page_attached_to_its_label   # se cuelga también sobre el commit 2a37d11; verificar resultado en Windows CI

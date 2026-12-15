@@ -1,0 +1,5 @@
+# Dependencias para desarrollar y probar Daz Manager (no son necesarias para usarlo).
+# La aplicación solo requiere requirements-gui.txt; Pillow es opcional en producción
+# y habilita el análisis y la reducción de texturas.
+-r requirements-gui.txt
+Pillow>=10
