@@ -1644,3 +1644,25 @@ Esta sección prevalece sobre los tamaños/márgenes anteriores del panel y las 
 - **Publicación:** el usuario crea el repositorio vacío en GitHub (`YagiSenpai/Yagih-Daz-Manager`), sube el contenido del ZIP descomprimido (incluida la carpeta oculta `.github`) y comprueba que la CI de Windows/Python 3.12 queda en verde. Sin credenciales en este entorno no se puede hacer push desde aquí; no se pega ningún token en el chat.
 
 **Estado:** árbol limpio preparado y verificado en commit inicial local; pendiente de que el usuario cree el repositorio en GitHub, suba el ZIP y confirme la CI.
+
+
+### 16.42. Diagnóstico y corrección del bloqueo en CI de Windows — 15 de diciembre de 2026
+
+**Verificación del repositorio nuevo (`YagiSenpai/Yagih-Daz-Manager`)**
+- La rama `main` contiene los 15 elementos de nivel superior y 37 archivos esperados, sin `daz_manager_datos/`, `AGENTS.md`, `artifacts/` ni `archive/stable-baseline/`.
+- Los archivos fueron subidos a GitHub en tres commits (`ca05ead`, `bd9b7a8` y `83ca94b`, este último añade `.github/workflows/ci.yml`).
+- La ejecución de GitHub Actions **Run 1 (`49614929472`, commit `83ca94b`)** quedó bloqueada durante más de 25 minutos en el paso `Run unit tests` (`windows-latest`, Python 3.12, `QT_QPA_PLATFORM=offscreen`).
+
+**Causa raíz identificada**
+- En `tests/test_qt_main_window.py`, `test_saved_tab_order_keeps_each_page_attached_to_its_label` cambia a `window.products_tab` al final de la prueba, lo que dispara `_on_tab` → `refresh_products()` en segundo plano (`window.busy = True`).
+- Inmediatamente después, el bloque `finally` llamaba a `window.close()` sin esperar con `self._wait_for_idle(window)`. Al estar `self.busy` activo, `DazManagerWindow.closeEvent` abría un diálogo modal `QMessageBox.warning("Tarea en curso", ...)` que en modo `offscreen` no puede cerrarse y dejaba la suite bloqueada indefinidamente (el mismo motivo por el que esa prueba figuraba en `tools/dev/known_hangs.txt`).
+- Además, `test_settings_change_library_updates_dialog_and_window` ejecutaba `on_change_lib()` (`persist=True`) sin aislar `dm.DATA_DIR`/`dm.CONFIG`, por lo que al correr las pruebas localmente podía escribir en `daz_manager_datos/`.
+
+**Correcciones aplicadas**
+- `tests/test_qt_main_window.py`: se añade `self._wait_for_idle(window)` antes de `window.close()` en `test_saved_tab_order_keeps_each_page_attached_to_its_label` y se aíslan las rutas de `dm` a un directorio temporal en `test_settings_change_library_updates_dialog_and_window`.
+- `.github/workflows/ci.yml`: se añade `timeout-minutes: 10` al job `tests` para que cualquier bloqueo futuro falle rápido en lugar de consumir horas de CI.
+
+**Pendiente**
+- Subir esta corrección al repositorio y confirmar en GitHub Actions que la CI de Windows/Python 3.12 termina en verde.
+- Confirmar con el usuario que `YagiSenpai/Daz-Manager` quedó archivado, que su `daz_manager_datos/` local sigue intacto tras probar en Windows y qué bloque de 16.38 priorizar a continuación (pulir Personalizar, dividir módulos o endurecer DSON).
+
