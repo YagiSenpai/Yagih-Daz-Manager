@@ -1,6 +1,7 @@
 """Pruebas de la GUI PySide6 de gestión de assets."""
 from __future__ import annotations
 
+import json
 import os
 import tempfile
 import time
@@ -30,8 +31,11 @@ from ui.qt_main_window import (
     _changed_unregistered_paths,
     _build_daz_content_library_script,
     _build_daz_content_library_refresh_script,
+    _build_daz_preview_script,
+    _infer_daz_figure_hints,
     _content_library_target,
     _content_library_refresh_note,
+    _extract_daz_content_folders,
     _refresh_daz_content_library,
     _daz_instance_args,
     _lucide_icon,
@@ -171,14 +175,24 @@ class QtMainWindowTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             widget = AssetCustomizationWidget(Path(folder))
             try:
+                self.assertIsInstance(widget.delete_button, InteractiveButton)
+                self.assertEqual(widget.delete_button.text(), "Eliminar…")
+                self.assertFalse(widget.delete_button.isEnabled())
+                self.assertIsInstance(widget.restore_button, InteractiveButton)
+                self.assertEqual(widget.restore_button.text(), "Restaurar…")
+                self.assertFalse(widget.restore_button.isEnabled())
+                widget.set_restore_callback(lambda: None)
+                widget.set_restore_count(2)
+                self.assertEqual(widget.restore_button.text(), "Restaurar… (2)")
+                self.assertTrue(widget.restore_button.isEnabled())
                 self.assertEqual(
                     [button.text() for button in widget.future_buttons],
-                    ["Renombrar…", "Mover…", "Categorías…", "Eliminar…"],
+                    ["Renombrar…", "Mover…", "Categorías…"],
                 )
                 self.assertTrue(all(isinstance(b, InteractiveButton) for b in widget.future_buttons))
                 self.assertTrue(all(not b.isEnabled() for b in widget.future_buttons))
                 boxes = widget.findChildren(QGroupBox)
-                self.assertTrue(any("próximamente" in box.title() for box in boxes))
+                self.assertTrue(any("Operaciones de personalización" in box.title() for box in boxes))
             finally:
                 widget.close()
 
@@ -245,6 +259,202 @@ class QtMainWindowTests(unittest.TestCase):
             finally:
                 self._wait_for_idle(window)
                 window.close()
+
+    def test_customization_shows_limit_warning_when_max_items_reached(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            library = Path(folder)
+            files = [
+                library / "People" / "ProdA" / "A1.duf",
+                library / "People" / "ProdA" / "A2.duf",
+                library / "People" / "ProdB" / "B1.duf",
+            ]
+            for path in files:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text('{"asset_info":{"label":"Item"}}', encoding="utf-8")
+
+            widget = AssetCustomizationWidget(library)
+            try:
+                widget.set_products([
+                    {
+                        "key": "prod-a",
+                        "name": "Producto A",
+                        "rows": [
+                            ("People/ProdA/A1.duf", 10, "ok"),
+                            ("People/ProdA/A2.duf", 10, "ok"),
+                        ],
+                    },
+                    {
+                        "key": "prod-b",
+                        "name": "Producto B",
+                        "rows": [("People/ProdB/B1.duf", 10, "ok")],
+                    },
+                ])
+                with patch("ui.asset_customization._MAX_ITEMS", 2):
+                    widget.scan()
+                    deadline = time.monotonic() + 5.0
+                    while widget._task is not None and time.monotonic() < deadline:
+                        self.app.processEvents()
+                        time.sleep(0.01)
+                    self.app.processEvents()
+                self.assertFalse(widget.limit_warning.isHidden())
+                self.assertIn("1 archivos", widget.limit_warning.text())
+                self.assertIn("1 producto(s)", widget.limit_warning.text())
+            finally:
+                widget.close()
+
+    def test_customization_shows_thumbnail_zone_and_resolved_dependencies(self) -> None:
+        from PySide6.QtGui import QColor, QImage
+
+        with tempfile.TemporaryDirectory() as folder:
+            library = Path(folder)
+            geom = library / "data" / "Artist" / "Item.dsf"
+            preset = library / "People" / "Genesis 9" / "Item.duf"
+            thumb = library / "People" / "Genesis 9" / "Item.duf.png"
+            geom.parent.mkdir(parents=True, exist_ok=True)
+            preset.parent.mkdir(parents=True, exist_ok=True)
+            geom.write_text('{"asset_info":{"id":"/data/Artist/Item.dsf"}}', encoding="utf-8")
+            preset.write_text(
+                json.dumps({
+                    "asset_info": {"id": "/People/Genesis%209/Item.duf", "label": "Item Preset"},
+                    "scene": {
+                        "nodes": [{"url": "/data/Artist/Item.dsf#geo"}],
+                        "materials": [{"url": "/Runtime/Textures/Artist/missing.jpg"}],
+                    },
+                }),
+                encoding="utf-8",
+            )
+            image = QImage(16, 16, QImage.Format.Format_RGBA8888)
+            image.fill(QColor("#cba6f7"))
+            self.assertTrue(image.save(str(thumb), "PNG"))
+
+            widget = AssetCustomizationWidget(library)
+            try:
+                widget.set_products([
+                    {
+                        "key": "prod-item",
+                        "name": "Producto Item",
+                        "rows": [
+                            ("People/Genesis 9/Item.duf", 100, "ok"),
+                            ("data/Artist/Item.dsf", 50, "ok"),
+                        ],
+                    }
+                ])
+                widget.scan()
+                deadline = time.monotonic() + 5.0
+                while widget._task is not None and time.monotonic() < deadline:
+                    self.app.processEvents()
+                    time.sleep(0.01)
+                self.app.processEvents()
+
+                product_item = widget.tree.topLevelItem(0)
+                people_folder = product_item.child(1)
+                g9_folder = people_folder.child(0)
+                file_item = g9_folder.child(0)
+                widget.tree.setCurrentItem(people_folder)
+                self.app.processEvents()
+                self.assertIn("Carpeta modificable", widget.detail_text.toPlainText())
+
+                widget.tree.setCurrentItem(file_item)
+                self.app.processEvents()
+                self.assertFalse(widget.preview.pixmap().isNull())
+                detail = widget.detail_text.toPlainText()
+                self.assertIn("Modificable (contenido de usuario)", detail)
+                self.assertIn("1 en biblioteca", detail)
+                self.assertIn("1 ausentes", detail)
+                self.assertIn("[OK · protegida] data/Artist/Item.dsf", detail)
+                self.assertIn("[AUSENTE · protegida] Runtime/Textures/Artist/missing.jpg", detail)
+
+                other = Path(folder) / "other-lib"
+                other.mkdir()
+                widget.set_library(other)
+                self.assertEqual(widget.tree.topLevelItemCount(), 0)
+                self.assertTrue(widget.limit_warning.isHidden())
+                self.assertIn("Biblioteca cambiada", widget.status.text())
+            finally:
+                widget.close()
+
+    def test_customization_delete_button_handles_selection_and_plan_dialog(self) -> None:
+        from PySide6.QtWidgets import QDialog
+        from ui.asset_customization import _QuarantinePlanDialog
+
+        with tempfile.TemporaryDirectory() as folder:
+            library = Path(folder)
+            files_content = {
+                "People/G8F/Pack/ItemA.duf": json.dumps({
+                    "asset_info": {"id": "/People/G8F/Pack/ItemA.duf"},
+                    "scene": {"nodes": [{"url": "/data/Artist/Pack/ItemA.dsf#geo"}]},
+                }),
+                "People/G8F/Pack/ItemA.duf.png": "png",
+                "data/Artist/Pack/ItemA.dsf": json.dumps({
+                    "asset_info": {"id": "/data/Artist/Pack/ItemA.dsf"},
+                }),
+            }
+            for rel, content in files_content.items():
+                path = library / rel
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(content, encoding="utf-8")
+
+            received: list[tuple[str, str, list[str]]] = []
+            widget = AssetCustomizationWidget(library)
+            widget.set_quarantine_callback(
+                lambda key, name, rels: received.append((key, name, rels))
+            )
+            try:
+                widget.set_products([
+                    {
+                        "key": "pack-1",
+                        "name": "Pack 1",
+                        "rows": [
+                            ("People/G8F/Pack/ItemA.duf", 100, "ok"),
+                            ("People/G8F/Pack/ItemA.duf.png", 20, "ok"),
+                            ("data/Artist/Pack/ItemA.dsf", 80, "ok"),
+                        ],
+                    }
+                ])
+                widget.scan()
+                deadline = time.monotonic() + 5.0
+                while widget._task is not None and time.monotonic() < deadline:
+                    self.app.processEvents()
+                    time.sleep(0.01)
+                self.app.processEvents()
+
+                root = widget.tree.topLevelItem(0)
+                data_folder = root.child(0)
+                people_folder = root.child(1)
+                widget.tree.setCurrentItem(data_folder)
+                self.app.processEvents()
+                self.assertFalse(widget.delete_button.isEnabled())
+
+                widget.tree.setCurrentItem(people_folder)
+                self.app.processEvents()
+                self.assertTrue(widget.delete_button.isEnabled())
+
+                def accept_with_orphans(dialog_self: _QuarantinePlanDialog) -> int:
+                    self.assertIsNotNone(dialog_self.include_orphans_checkbox)
+                    dialog_self.include_orphans_checkbox.setChecked(True)
+                    return int(QDialog.DialogCode.Accepted)
+
+                with patch.object(_QuarantinePlanDialog, "exec", accept_with_orphans):
+                    widget.delete_button.click()
+                    deadline = time.monotonic() + 5.0
+                    while widget._plan_task is not None and time.monotonic() < deadline:
+                        self.app.processEvents()
+                        time.sleep(0.01)
+                    self.app.processEvents()
+
+                self.assertEqual(len(received), 1)
+                key, name, rels = received[0]
+                self.assertEqual((key, name), ("pack-1", "Pack 1"))
+                self.assertEqual(
+                    set(rels),
+                    {
+                        "People/G8F/Pack/ItemA.duf",
+                        "People/G8F/Pack/ItemA.duf.png",
+                        "data/Artist/Pack/ItemA.dsf",
+                    },
+                )
+            finally:
+                widget.close()
 
     def test_catppuccin_mocha_palette_is_used(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
@@ -1458,6 +1668,41 @@ class QtMainWindowTests(unittest.TestCase):
         script = _build_daz_content_library_refresh_script()
         self.assertIn("oContentMgr.refresh(false)", script)
         self.assertIn("oAssetMgr.updateFolderBasedContainers()", script)
+
+        with tempfile.TemporaryDirectory() as folder:
+            library = Path(folder)
+            pose_dir = library / "People" / "Genesis 8 Female" / "Poses" / "Pack"
+            pose_dir.mkdir(parents=True)
+            targets = _extract_daz_content_folders(
+                library,
+                [
+                    "People/Genesis 8 Female/Poses/Pack/Pose1.duf",
+                    "People/Genesis 8 Female/Poses/Pack/Pose2.duf",
+                    "data/DAZ 3D/Genesis 8/Female/Morphs/Artist/Body.dsf",
+                ],
+            )
+            self.assertEqual(targets, [("native", "People/Genesis 8 Female/Poses/Pack")])
+            selective_script = _build_daz_content_library_refresh_script(library, targets)
+            self.assertIn("oPane.updateContainer(aIdPath)", selective_script)
+            self.assertIn("People/Genesis 8 Female/Poses/Pack", selective_script)
+
+            morph_preview = _build_daz_preview_script(
+                library / "data/DAZ 3D/Genesis 8/Female/Morphs/Pack/Morph.dsf",
+                is_morph=True,
+                modifier_names=["FBMTest"],
+                desired_value=1.0,
+            )
+            self.assertIn("FBMTest", morph_preview)
+            self.assertIn("selectBestFigure", morph_preview)
+            self.assertIn("genesis 8 female", morph_preview)
+            self.assertIn("oProp.setValue(nNext)", morph_preview)
+
+            pose_preview = _build_daz_preview_script(
+                library / "People/Genesis 8 Female/Poses/Pose.duf", is_morph=False
+            )
+            self.assertIn("selectBestFigure", pose_preview)
+            self.assertIn("oContentMgr.openFile(", pose_preview)
+            self.assertIn("genesis 8 female", _infer_daz_figure_hints("data/DAZ 3D/Genesis 8/Female/Morphs/A.dsf"))
         self.assertNotIn("browseToNativeFolder", script)
 
     def test_content_library_refresh_skips_when_daz_is_closed(self) -> None:
@@ -1470,7 +1715,11 @@ class QtMainWindowTests(unittest.TestCase):
                 patch("ui.qt_main_window.subprocess.Popen") as launch,
             ):
                 result = _refresh_daz_content_library(folder)
+                data_result = _refresh_daz_content_library(
+                    folder, ["data/DAZ 3D/Genesis 8/Female/Morphs/Pack/Body.dsf"]
+                )
         self.assertEqual(result, ("closed", ""))
+        self.assertEqual(data_result, ("closed", ""))
         launch.assert_not_called()
 
     def test_content_library_refresh_reuses_open_daz_instance(self) -> None:
