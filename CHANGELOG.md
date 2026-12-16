@@ -1,3 +1,74 @@
+## Versión 17.01 — Auditoría y pulido de Personalizar y Cuarentena — 16 de diciembre de 2026
+
+- El contador de **Restaurar… (N)** en **Personalizar** ahora refleja el número real de **productos agrupados** y se actualiza también cuando se borra una cuarentena desde la pestaña **Cuarentena**.
+- El estado visual **`DAZ · Activo / Aplicado`** se reinicia al cambiar de biblioteca y al enviar archivos a cuarentena.
+- Limpieza automática de scripts temporales `DazManager_*.dsa` antiguos en `%TEMP%`.
+- El aviso de recargar la figura/escena para cambios en `data/` solo aparece cuando **DAZ Studio** está abierto.
+- Si un mismo archivo aparece en más de una tanda de cuarentena del mismo producto dentro de **Restaurar…**, se muestra la fecha de cada tanda para distinguirlos.
+- Retirados imports y atributos obsoletos (`sys` en `core/manager.py`, `QPlainTextEdit` en `ui/qt_main_window.py`, `_filter_active` en `ui/asset_customization.py`).
+
+## Personalizar: Opción A — limpieza de scripts de Shaping y refresco nativo de Content Library — 16 de diciembre de 2026
+
+- Retirado por completo todo código y script destinado a modificar o refrescar **Shaping** en caliente (`RemoveMorphs`, `RestoreMorphs`, `DzMorphDeltas` y `dson_morph_payload`), evitando filas fantasma y cierres en **DAZ Studio 6**.
+- Conservado el refresco selectivo instantáneo de carpetas en **Content Library** para archivos `.duf` y el botón **`DAZ · Inactivo / Activo`** con autoselección de figura.
+- Al eliminar o restaurar morphs/datos en `data/`, se muestra un aviso claro indicando recargar la figura o escena en DAZ Studio cuando se desee ver el cambio en **Shaping**.
+
+## Personalizar: método directo seguro (16.46) para eliminar y restaurar morphs en vivo — 15 de diciembre de 2026
+
+- Retirado el botón **Recargar en DAZ** (evita avisos de *Missing Files* al reabrir escenas con morphs eliminados).
+- Al eliminar morphs `.dsf`, vuelve el método seguro de la versión 16.46 (`setValue(0.0)` + `oObj.removeModifier(oMod)`, sin `deleteLater()` ni `removeProperty()`, evitando el crash en `dzcore.dll`).
+- Al restaurar morphs `.dsf` (desde **Personalizar** o **Cuarentena**), se vuelve a añadir el morph en vivo con `DzMorph` / `DzMorphDeltas` y presentación `Modifier/Shape` para **Shaping**.
+
+## Personalizar: solución segura para DAZ Studio 6 con «Recargar en DAZ» — 15 de diciembre de 2026
+
+- Retirados los scripts que modificaban morphs en caliente (`removeModifier` / `deleteLater` / `DzMorphDeltas`) para eliminar por completo el crash en `dzcore.dll` y las filas fantasma en **DAZ Studio 6**.
+- Nuevo botón **`Recargar en DAZ`** en Personalizar: guarda la escena actual en un archivo `.duf` temporal silencioso y la reabre en DAZ Studio para actualizar **Shaping** de forma nativa (desaparecen morphs eliminados y cargan los restaurados con sus fórmulas ERC y Property Cards) conservando pose, ropa, luces y materiales.
+
+## Personalizar: eliminación limpia sin filas fantasma e inyección en vivo de morphs restaurados — 15 de diciembre de 2026
+
+- Al eliminar morphs `.dsf`, el DAZ Script oculta y retira el canal del grupo, limpia propiedades/alias del nodo, destruye el modificador (`deleteLater()`) y reconstruye **Shaping** para evitar filas fantasma.
+- Al restaurar morphs `.dsf`, Yagih Daz Manager lee sus metadatos y deltas DSON y los inyecta en vivo en la figura compatible mediante `DzMorph` + `DzMorphDeltas` + `addModifier`, apareciendo de nuevo en **Shaping** al instante y listos para probar.
+
+## Personalizar: reconstrucción limpia de Shaping y textos pulidos del botón DAZ — 15 de diciembre de 2026
+
+- Al eliminar o restaurar morphs `.dsf`, DAZ Studio reconstruye limpiamente los paneles **Shaping** y **Parameters** (deselección + `processEvents()` + reselección + refresco de paneles) para evitar huecos o filas fantasma y mostrar los morphs restaurados al instante.
+- Etiquetas más limpias y concisas en el botón de prueba: **`DAZ · Inactivo`** (rojo) / **`DAZ · Activo`** (verde) para morphs y **`DAZ · Sin aplicar`** (rojo) / **`DAZ · Aplicado`** (verde) para poses/presets.
+
+## Personalizar: Shaping en vivo al restaurar, autoselección de figura, botón verde/rojo y Restaurar agrupado — 15 de diciembre de 2026
+
+- Al restaurar morphs `.dsf` (desde **Personalizar** o **Cuarentena**), DAZ Studio recarga el morph en vivo sobre la figura compatible para actualizar **Shaping** al instante.
+- **Probar en DAZ** selecciona automáticamente la figura raíz compatible (por ejemplo *Genesis 8 Female*, evitando seleccionar pestañas/accesorios) y muestra guía visual de estado: **verde (`Aplicado`)** y **rojo (`Quitado`)**.
+- Los morphs `.dsf` sin Property Card propio muestran tarjeta **negra** en la vista previa, igual que en Shaping de DAZ Studio.
+- El diálogo **Restaurar…** agrupa todos los envíos del mismo producto en una sola fila, organiza las poses/morphs por carpeta y empareja automáticamente las miniaturas `.png` ligadas para que se restauren junto con su archivo sin duplicar filas.
+
+## Personalizar: Property Cards, Probar en DAZ, restauración selectiva y árbol persistente — 15 de diciembre de 2026
+
+- Personalizar conserva las carpetas abiertas, la selección y el scroll tras eliminar o restaurar archivos, sin contraer todo el árbol.
+- El diálogo **Restaurar…** permite restauración **selectiva** con casillas (*Marcar todo* / *Desmarcar todo*) y muestra la **miniatura** de cada archivo (incluidos Property Cards de morphs `.dsf`).
+- Los morphs `.dsf` muestran su **Property Card** (`presentation.icon_large` / `icon_small`) o su color de deslizador como miniatura.
+- Nuevo botón **`Probar en DAZ`** para alternar un morph (`0 % ↔ 100 %`) o aplicar una pose `.duf` sobre la figura seleccionada en DAZ Studio; al eliminar morphs, se retiran también en vivo de Shaping mediante `removeModifier`.
+
+## Personalizar: morphs `.dsf`, restauración directa y refresco selectivo en DAZ Studio — 15 de diciembre de 2026
+
+- Corregido el `AttributeError` (`_report_quarantine_result`) al finalizar **Personalizar → Eliminar…**, usando `self._report_move(...)`.
+- `core/dson.py` habilita la eliminación a cuarentena de **morphs `.dsf`** bajo `data/…/Morphs/` (`is_daz_morph_path`, `is_quarantinable_daz_path`) y amplía el análisis de dependencias para cruzar también **fórmulas ERC** (`output`, `parent` y URLs con prefijo de nodo como `Genesis8Female:/data/…`), manteniendo protegidas geometrías y `Runtime/`.
+- Personalizar incorpora el botón **`Restaurar…`** (con contador y diálogo `PersonalizarRestoreDialog`) para deshacer cuarentenas en un clic sin cambiar de pestaña.
+- Al eliminar o restaurar, DAZ Studio actualiza **únicamente las carpetas afectadas** en Content Library mediante `oPane.updateContainer(aIdPath)` (sin recargar toda la biblioteca ni cambiar tu carpeta actual).
+
+## Personalizar: Eliminar… (a cuarentena reversible) — 15 de diciembre de 2026
+
+- Personalizar (`ui/asset_customization.py`) activa la selección múltiple (`Ctrl`/`Shift` o carpetas modificables) y la operación **`Eliminar…`** con análisis de dependencias en segundo plano entre **todos los productos registrados**.
+- `core/dson.py` incorpora `sidecar_thumbnail_paths()` y `plan_product_quarantine()` para proteger automáticamente rutas en `data/` y `Runtime/`, archivos compartidos y archivos referenciados por cualquier otro `.duf`/`.dsf` restante, incluir miniaturas laterales (`.duf.png`, `.png`, `.tip.png`) y detectar en cadena recursos exclusivos huérfanos (`DUF → data/*.dsf → Runtime/Textures/*`) como casilla opcional en el diálogo de confirmación.
+- `core/manager.py` añade `quarantine_product_files()` y amplía `restore_quarantine()` para sincronizar `AssetDatabase` (`Manifest.dsx` y `metadata.json`), `PRODUCTS` y `BASE` tanto al enviar a cuarentena como al restaurar desde la pestaña **Cuarentena**.
+- Se amplían las pruebas en `tests/test_dson.py` (+2), `tests/test_install_transactions.py` (+1) y `tests/test_qt_main_window.py` (+1 y actualización de operaciones).
+
+## Refinamiento de Personalizar y dependencias DSON — 15 de diciembre de 2026
+
+- `core/dson.py` incorpora `is_protected_daz_path()`, `normalize_dson_reference()`, `resolve_dson_references()` y `build_product_dependency_graph()` para resolver URLs DSON a rutas físicas de la biblioteca, distinguir raíces protegidas (`data/` y `Runtime/`) y calcular dependencias salientes/entrantes.
+- Personalizar (`ui/asset_customization.py`) muestra un banner visible cuando se alcanza el límite de 20.000 archivos (con recuento de archivos y productos omitidos) y amplía la ficha de detalles con la zona DAZ y el estado resuelto de cada dependencia (`[OK]`, `[AUSENTE]`, `[EXTERNA]` y marca de ruta protegida).
+- Se amplían las pruebas en `tests/test_dson.py` (+4) y `tests/test_qt_main_window.py` (+2).
+- La vista permanece en solo lectura; la siguiente fase implementará **Eliminar… (a cuarentena reversible)** apoyándose en este grafo de dependencias.
+
 ## Corrección del bloqueo de pruebas Qt en CI — 15 de diciembre de 2026
 
 - Se corrige el bloqueo indefinido de `test_saved_tab_order_keeps_each_page_attached_to_its_label` en modo `offscreen` (Windows CI y Linux): ahora espera a que termine el refresco en segundo plano (`_wait_for_idle`) antes de cerrar la ventana, evitando el diálogo modal bloqueante de `closeEvent`.

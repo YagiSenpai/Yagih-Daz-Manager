@@ -67,9 +67,9 @@ No necesita nada de la carpeta `tools/`: es solo para desarrollo.
 - Los cambios de geometría deben probarse con la ventana en posiciones no maximizadas (por ejemplo acoplada a la derecha), no solo en una pantalla completa.
 - Mantener las pruebas existentes como protección contra regresiones y ampliarlas.
 
-## 7. Mensaje de traspaso para la siguiente sesión (obligatorio)
+## 7. Mensaje de traspaso para la siguiente sesión (obligatorio al cierre)
 
-**Al finalizar cada sesión**, Claude envía al usuario un mensaje listo para pegar en el chat nuevo, dentro de un bloque de código para que se copie sin cambios. Debe escribirse **después** de actualizar el documento maestro y de generar el ZIP, para que coincida con lo realmente entregado. No sustituye al documento: lo resume y apunta a él.
+**Solo cuando el usuario indique que da por finalizada la sesión** (no tras cada implementación intermedia), el asistente envía un mensaje listo para pegar en el chat nuevo, dentro de un bloque de código para que se copie sin cambios. Debe escribirse **después** de actualizar el documento maestro y de generar el ZIP, para que coincida con lo realmente entregado. No sustituye al documento: lo resume y apunta a él.
 
 Debe incluir siempre:
 

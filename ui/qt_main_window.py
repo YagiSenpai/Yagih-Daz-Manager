@@ -23,7 +23,7 @@ import traceback
 import uuid
 import zlib
 from datetime import datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Optional
 
 from PySide6.QtCore import QByteArray, QEvent, QObject, QRunnable, QThreadPool, Qt, QTimer, Signal, QSize, QPoint, QRect, QRectF, QUrl, QPropertyAnimation, QParallelAnimationGroup, QEasingCurve, Property
@@ -51,7 +51,6 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QMainWindow,
     QMessageBox,
-    QPlainTextEdit,
     QProgressBar,
     QPushButton,
     QRadioButton,
@@ -67,7 +66,11 @@ from PySide6.QtWidgets import (
 )
 
 from core import manager as dm
-from ui.asset_customization import AssetCustomizationWidget
+from ui.asset_customization import (
+    AssetCustomizationWidget,
+    PersonalizarRestoreDialog,
+    _group_restore_entries,
+)
 from ui.widgets import InteractiveButton
 
 
@@ -588,8 +591,128 @@ def _build_daz_content_library_script(
 
 
 
-def _build_daz_content_library_refresh_script() -> str:
-    """Crea un DAZ Script que refresca la vista de carpetas de Content Library."""
+def _extract_daz_content_folders(
+    library_root: Path | str,
+    relative_paths: list[str] | tuple[str, ...],
+) -> list[tuple[str, str]]:
+    """Devuelve pares únicos `(modo, carpeta_relativa)` visibles en Content Library.
+
+    Omite `data/` y rutas de `Runtime/` fuera de `Runtime/Libraries/`. Si la carpeta
+    exacta fue podada por quedar vacía, sube al ancestro existente dentro de la biblioteca.
+    """
+    root = Path(library_root).expanduser().resolve()
+    folders: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for raw in relative_paths:
+        normalized = str(raw).replace("\\", "/").strip("/")
+        parts = PurePosixPath(normalized).parts
+        if len(parts) < 2 or any(part in ("", ".", "..") for part in parts):
+            continue
+        first = parts[0].casefold()
+        if first == "data":
+            continue
+        if first == "runtime":
+            if len(parts) < 3 or parts[1].casefold() != "libraries":
+                continue
+            mode = "poser"
+            dir_parts = list(parts[2:-1])
+            base_prefix = root / "Runtime" / "Libraries"
+        else:
+            mode = "native"
+            dir_parts = list(parts[:-1])
+            base_prefix = root
+
+        while dir_parts and not base_prefix.joinpath(*dir_parts).is_dir():
+            dir_parts.pop()
+        rel_folder = "/".join(dir_parts)
+        key = (mode, rel_folder.casefold())
+        if key in seen:
+            continue
+        seen.add(key)
+        folders.append((mode, rel_folder))
+    folders.sort(key=lambda item: (item[0], item[1].casefold()))
+    return folders
+
+
+def _build_daz_content_library_refresh_script(
+    library_root: Path | str | None = None,
+    target_folders: list[tuple[str, str]] | tuple[tuple[str, str], ...] | None = None,
+) -> str:
+    """Crea un DAZ Script que refresca Content Library (solo carpetas afectadas si se indican)."""
+    if library_root is not None and target_folders:
+        root = str(Path(library_root).resolve()).replace("\\", "/").rstrip("/")
+        if root:
+            targets_payload = [
+                {"native": mode == "native", "folder": folder}
+                for mode, folder in target_folders
+            ]
+            script = r'''(function() {
+    try {
+        var oPaneMgr = MainWindow.getPaneMgr();
+        var oPane = oPaneMgr ? oPaneMgr.findPane("DzContentLibraryPane") : null;
+        var oContentMgr = App.getContentMgr();
+        var oAssetMgr = App.getAssetMgr();
+        if (!oContentMgr) throw "No se pudo acceder al administrador de contenido.";
+        if (!oPane || !oAssetMgr) {
+            oContentMgr.refresh(false);
+            if (oAssetMgr) oAssetMgr.updateFolderBasedContainers();
+            return;
+        }
+
+        var sExpectedRoot = String(__LIBRARY_ROOT__).replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+        var findMappedRoot = function(bNative) {
+            var nCount = bNative
+                ? oContentMgr.getNumContentDirectories()
+                : oContentMgr.getNumPoserDirectories();
+            for (var n = 0; n < nCount; n += 1) {
+                var sCandidate = bNative
+                    ? oContentMgr.getContentDirectoryPath(n)
+                    : oContentMgr.getPoserDirectoryPath(n);
+                var sNorm = String(sCandidate).replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+                if (sNorm === sExpectedRoot) {
+                    return String(sCandidate).replace(/\\/g, "/").replace(/\/+$/, "");
+                }
+            }
+            return "";
+        };
+
+        var aTargets = __TARGET_FOLDERS__;
+        var bUpdatedAny = false;
+        for (var t = 0; t < aTargets.length; t += 1) {
+            var bNative = Boolean(aTargets[t].native);
+            var sMappedRoot = findMappedRoot(bNative);
+            if (!sMappedRoot) continue;
+            var sBase = bNative ? sMappedRoot : sMappedRoot + "/Runtime/Libraries";
+            var sRel = String(aTargets[t].folder || "").replace(/^\/+|\/+$/g, "");
+            var aParts = sRel ? sRel.split("/") : [];
+            var oRootId = bNative ? oAssetMgr.getStudioDirID() : oAssetMgr.getPoserDirID();
+            var aIdPath = [oRootId, sBase];
+            for (var i = 0; i < aParts.length; i += 1) {
+                aIdPath.push(
+                    String("%1/%2").arg(sBase).arg(aParts.slice(0, i + 1).join("/"))
+                );
+            }
+            oPane.updateContainer(aIdPath);
+            bUpdatedAny = true;
+        }
+        if (!bUpdatedAny) {
+            oContentMgr.refresh(false);
+            oAssetMgr.updateFolderBasedContainers();
+        }
+    } catch (e) {
+        MessageBox.critical(
+            "No se pudo actualizar Content Library: " + e,
+            "Daz-Manager",
+            "&OK"
+        );
+    }
+})();'''
+            return (
+                script
+                .replace("__LIBRARY_ROOT__", json.dumps(root, ensure_ascii=False))
+                .replace("__TARGET_FOLDERS__", json.dumps(targets_payload, ensure_ascii=False))
+            )
+
     return r'''(function() {
     try {
         var oContentMgr = App.getContentMgr();
@@ -784,7 +907,35 @@ def _show_in_content_library(
     return True, ""
 
 
-def _refresh_daz_content_library(library: Path | str) -> tuple[str, str]:
+def _cleanup_old_daz_temp_scripts(max_age_seconds: float = 600.0) -> int:
+    """Elimina scripts temporales DazManager_*.dsa antiguos en %TEMP% para evitar acumulación."""
+    removed = 0
+    temp_dir = Path(tempfile.gettempdir())
+    cutoff = datetime.now().timestamp() - max(0.0, float(max_age_seconds))
+    try:
+        candidates = list(temp_dir.glob("DazManager_*.dsa"))
+    except OSError:
+        return 0
+    for path in candidates:
+        try:
+            if path.is_file() and path.stat().st_mtime <= cutoff:
+                path.unlink(missing_ok=True)
+                removed += 1
+        except OSError:
+            continue
+    return removed
+
+
+def _personalizar_restore_count(entries: list[dict[str, Any]] | None = None) -> int:
+    """Devuelve el número de productos con archivos restaurables en Personalizar."""
+    source = dm.list_personalizar_quarantines() if entries is None else entries
+    return len(_group_restore_entries(source))
+
+
+def _refresh_daz_content_library(
+    library: Path | str,
+    relative_paths: list[str] | tuple[str, ...] | None = None,
+) -> tuple[str, str]:
     """Actualiza Content Library en una instancia abierta; nunca inicia DAZ solo para refrescar."""
     if not Path(library).is_dir():
         return "error", "La biblioteca configurada ya no está disponible."
@@ -795,12 +946,22 @@ def _refresh_daz_content_library(library: Path | str) -> tuple[str, str]:
     if executable is None:
         return ("error", error) if error else ("closed", "")
 
+    target_folders: list[tuple[str, str]] | None = None
+    if relative_paths is not None:
+        target_folders = _extract_daz_content_folders(library, relative_paths)
+        if not target_folders:
+            return "data_only", ""
+
+    _cleanup_old_daz_temp_scripts()
     script_path = Path(tempfile.gettempdir()) / (
         f"DazManager_ContentLibraryRefresh_{uuid.uuid4().hex}.dsa"
     )
     try:
         script_path.write_text(
-            _build_daz_content_library_refresh_script(),
+            _build_daz_content_library_refresh_script(
+                library_root=library if target_folders else None,
+                target_folders=target_folders,
+            ),
             encoding="utf-8",
         )
         subprocess.Popen(
@@ -815,11 +976,225 @@ def _refresh_daz_content_library(library: Path | str) -> tuple[str, str]:
         except OSError:
             pass
         return "error", f"No se pudo enviar la actualización a DAZ Studio: {exc}"
+    if target_folders:
+        return "refreshed_folders", str(len(target_folders))
     return "refreshed", ""
+
+
+def _infer_daz_figure_hints(file_path: Path | str) -> list[str]:
+    """Infiere pistas de generación de figura DAZ a partir de la ruta del archivo."""
+    norm = str(file_path).replace("\\", "/").casefold()
+    hints: list[str] = []
+    patterns = (
+        (("genesis 8/female", "genesis 8 female", "genesis8female", "g8f"), ["genesis 8 female", "genesis8female", "genesis 8"]),
+        (("genesis 8/male", "genesis 8 male", "genesis8male", "g8m"), ["genesis 8 male", "genesis8male", "genesis 8"]),
+        (("genesis 8.1/female", "genesis 8.1 female", "genesis8_1female"), ["genesis 8.1 female", "genesis 8 female", "genesis 8"]),
+        (("genesis 8.1/male", "genesis 8.1 male", "genesis8_1male"), ["genesis 8.1 male", "genesis 8 male", "genesis 8"]),
+        (("genesis 9", "genesis9", "/g9/"), ["genesis 9", "genesis9"]),
+        (("genesis 3/female", "genesis 3 female", "genesis3female", "g3f"), ["genesis 3 female", "genesis3female", "genesis 3"]),
+        (("genesis 3/male", "genesis 3 male", "genesis3male", "g3m"), ["genesis 3 male", "genesis3male", "genesis 3"]),
+        (("genesis 2/female", "genesis 2 female", "genesis2female", "g2f"), ["genesis 2 female", "genesis2female", "genesis 2"]),
+        (("genesis 2/male", "genesis 2 male", "genesis2male", "g2m"), ["genesis 2 male", "genesis2male", "genesis 2"]),
+        (("genesis 8", "genesis8"), ["genesis 8", "genesis8"]),
+    )
+    for needles, targets in patterns:
+        if any(needle in norm for needle in needles):
+            for target in targets:
+                if target not in hints:
+                    hints.append(target)
+    return hints
+
+
+_DAZ_FIND_FIGURE_JS = r'''
+        function isRootFigure(oCand) {
+            if (!oCand || !oCand.inherits || !oCand.inherits("DzFigure")) return false;
+            var oParent = oCand.getNodeParent ? oCand.getNodeParent() : null;
+            return !(oParent && oParent.inherits && oParent.inherits("DzFigure"));
+        }
+        function nodeMatchesHint(oCand, sHint) {
+            var sLabel = String(oCand.getLabel ? oCand.getLabel() : "").toLowerCase();
+            var sName = String(oCand.name || "").toLowerCase();
+            return sLabel.indexOf(sHint) >= 0 || sName.indexOf(sHint) >= 0;
+        }
+        function findMorphProperty(oFig, aTargets, aLower) {
+            var oObj = oFig && oFig.getObject ? oFig.getObject() : null;
+            if (oObj) {
+                for (var m = 0; m < oObj.getNumModifiers(); m += 1) {
+                    var oMod = oObj.getModifier(m);
+                    if (!oMod) continue;
+                    var sModName = String(oMod.name || "").toLowerCase();
+                    var sModLabel = String(oMod.getLabel ? oMod.getLabel() : "").toLowerCase();
+                    if (aLower.indexOf(sModName) >= 0 || (sModLabel && aLower.indexOf(sModLabel) >= 0)) {
+                        if (oMod.getValueChannel) return oMod.getValueChannel();
+                    }
+                }
+            }
+            if (oFig && oFig.findProperty) {
+                for (var j = 0; j < aTargets.length; j += 1) {
+                    var oFound = oFig.findProperty(aTargets[j]);
+                    if (oFound) return oFound;
+                }
+            }
+            return null;
+        }
+        function selectBestFigure(aHints, aTargets, aLower) {
+            var oSel = Scene.getPrimarySelection();
+            if (oSel && oSel.inherits && oSel.inherits("DzBone")) {
+                var oSkel = oSel.getSkeleton();
+                if (oSkel) oSel = oSkel;
+            }
+            if (oSel && isRootFigure(oSel)) {
+                if (!aTargets || findMorphProperty(oSel, aTargets, aLower)) {
+                    return oSel;
+                }
+            }
+            var aNodes = Scene.getNodeList();
+            var aRoots = [];
+            for (var i = 0; i < aNodes.length; i += 1) {
+                if (isRootFigure(aNodes[i])) aRoots.push(aNodes[i]);
+            }
+            if (aTargets && aTargets.length) {
+                for (var h = 0; h < aHints.length; h += 1) {
+                    for (var r = 0; r < aRoots.length; r += 1) {
+                        if (nodeMatchesHint(aRoots[r], aHints[h]) && findMorphProperty(aRoots[r], aTargets, aLower)) {
+                            Scene.selectAllNodes(false);
+                            aRoots[r].select(true);
+                            return aRoots[r];
+                        }
+                    }
+                }
+                for (var r2 = 0; r2 < aRoots.length; r2 += 1) {
+                    if (findMorphProperty(aRoots[r2], aTargets, aLower)) {
+                        Scene.selectAllNodes(false);
+                        aRoots[r2].select(true);
+                        return aRoots[r2];
+                    }
+                }
+            }
+            for (var h2 = 0; h2 < aHints.length; h2 += 1) {
+                for (var r3 = 0; r3 < aRoots.length; r3 += 1) {
+                    if (nodeMatchesHint(aRoots[r3], aHints[h2])) {
+                        Scene.selectAllNodes(false);
+                        aRoots[r3].select(true);
+                        return aRoots[r3];
+                    }
+                }
+            }
+            if (aRoots.length > 0) {
+                Scene.selectAllNodes(false);
+                aRoots[0].select(true);
+                return aRoots[0];
+            }
+            return oSel;
+        }
+'''
+
+
+def _build_daz_preview_script(
+    file_path: Path | str,
+    *,
+    is_morph: bool = False,
+    modifier_names: list[str] | tuple[str, ...] | None = None,
+    desired_value: float | None = None,
+) -> str:
+    """Genera un DAZ Script que autoselecciona la figura compatible y prueba morph o .duf."""
+    hints = _infer_daz_figure_hints(file_path)
+    if is_morph:
+        names = [str(n).strip() for n in (modifier_names or ()) if str(n).strip()]
+        if not names:
+            names = [Path(file_path).stem]
+        script = r'''(function() {
+    try {''' + _DAZ_FIND_FIGURE_JS + r'''
+        var aHints = __FIGURE_HINTS__;
+        var aTargets = __MORPH_NAMES__;
+        var aLower = [];
+        for (var i = 0; i < aTargets.length; i += 1) {
+            aLower.push(String(aTargets[i]).toLowerCase());
+        }
+        var oNode = selectBestFigure(aHints, aTargets, aLower);
+        if (!oNode) {
+            MessageBox.information(
+                "No se encontró ninguna figura abierta en DAZ Studio para probar este morph.",
+                "Yagih Daz Manager",
+                "&OK"
+            );
+            return;
+        }
+        var oProp = findMorphProperty(oNode, aTargets, aLower);
+        if (!oProp) {
+            MessageBox.information(
+                "No se encontró este morph en la figura (" + oNode.getLabel() + ").\n" +
+                "Comprueba que corresponda a esa generación de figura.",
+                "Yagih Daz Manager",
+                "&OK"
+            );
+            return;
+        }
+        var vDesired = __DESIRED_VALUE__;
+        var nCurrent = oProp.getValue ? oProp.getValue() : 0.0;
+        var nNext = (vDesired === null) ? (Math.abs(nCurrent) > 0.001 ? 0.0 : 1.0) : Number(vDesired);
+        oProp.setValue(nNext);
+    } catch (e) {
+        MessageBox.critical("No se pudo probar el morph: " + e, "Yagih Daz Manager", "&OK");
+    }
+})();'''
+        return (
+            script
+            .replace("__FIGURE_HINTS__", json.dumps(hints, ensure_ascii=False))
+            .replace("__MORPH_NAMES__", json.dumps(names, ensure_ascii=False))
+            .replace("__DESIRED_VALUE__", "null" if desired_value is None else json.dumps(float(desired_value)))
+        )
+
+    abs_path = str(Path(file_path).resolve()).replace("\\", "/")
+    script = r'''(function() {
+    try {''' + _DAZ_FIND_FIGURE_JS + r'''
+        var aHints = __FIGURE_HINTS__;
+        selectBestFigure(aHints, null, null);
+        var oContentMgr = App.getContentMgr();
+        if (!oContentMgr) throw "No se pudo acceder al administrador de contenido.";
+        oContentMgr.openFile(__FILE_PATH__, true);
+    } catch (e) {
+        MessageBox.critical("No se pudo aplicar el archivo en DAZ Studio: " + e, "Yagih Daz Manager", "&OK");
+    }
+})();'''
+    return (
+        script
+        .replace("__FIGURE_HINTS__", json.dumps(hints, ensure_ascii=False))
+        .replace("__FILE_PATH__", json.dumps(abs_path, ensure_ascii=False))
+    )
+
+
+def _send_daz_script_to_running_instance(script_text: str, prefix: str) -> tuple[str, str]:
+    executable, instance_args, error = _find_daz_studio_launch_target(
+        allow_launch_when_closed=False
+    )
+    if executable is None:
+        return ("error", error) if error else ("closed", "")
+    _cleanup_old_daz_temp_scripts()
+    script_path = Path(tempfile.gettempdir()) / f"{prefix}_{uuid.uuid4().hex}.dsa"
+    try:
+        script_path.write_text(script_text, encoding="utf-8")
+        subprocess.Popen(
+            [str(executable), *instance_args, str(script_path)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except (OSError, ValueError) as exc:
+        try:
+            script_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return "error", f"No se pudo enviar el script a DAZ Studio: {exc}"
+    return "sent", ""
 
 
 def _content_library_refresh_note(result: tuple[str, str]) -> str:
     status, message = result
+    if status == "refreshed_folders":
+        return f"Se actualizó en DAZ Studio solo la carpeta afectada ({message})."
+    if status == "data_only":
+        return "Los cambios afectan a archivos internos en data/ (morphs/geometría): recarga la figura o escena en DAZ Studio para verlos en Shaping."
     if status == "refreshed":
         return "Content Library se actualizó en DAZ Studio."
     if status == "error":
@@ -2179,6 +2554,9 @@ class DazManagerWindow(QMainWindow):
     def _tab_customization(self) -> None:
         self.customization_tab = AssetCustomizationWidget(self.lib)
         self.customization_tab.set_reload_callback(self._reload_customization)
+        self.customization_tab.set_quarantine_callback(self._quarantine_customization_files)
+        self.customization_tab.set_restore_callback(self._open_personalizar_restore)
+        self.customization_tab.set_daz_preview_callback(self._preview_customization_in_daz)
         self.tabs.addTab(self.customization_tab, "Personalizar")
 
     def _tab_textures(self) -> None:
@@ -4176,6 +4554,133 @@ class DazManagerWindow(QMainWindow):
             return
         self.refresh_products(rescan_customization=True)
 
+    def _preview_customization_in_daz(
+        self,
+        file_path: Path,
+        is_morph: bool,
+        modifier_names: list[str],
+        desired_value: float | None = None,
+    ) -> bool:
+        if not file_path.is_file():
+            self.info("Probar en DAZ", "El archivo seleccionado ya no existe en disco.", "warn")
+            return False
+        script = _build_daz_preview_script(
+            file_path,
+            is_morph=is_morph,
+            modifier_names=modifier_names,
+            desired_value=desired_value,
+        )
+        status, message = _send_daz_script_to_running_instance(
+            script, "DazManager_PreviewAsset"
+        )
+        if status == "closed":
+            self.info(
+                "DAZ Studio no está abierto",
+                "Abre DAZ Studio con tu figura en escena para probar "
+                + ("este morph (0 % ↔ 100 %)." if is_morph else "esta pose o preset."),
+            )
+            return False
+        if status == "error":
+            self.info("No se pudo probar en DAZ Studio", message, "warn")
+            return False
+        if is_morph:
+            state_label = "Aplicado (100 %)" if (desired_value is None or desired_value > 0.0) else "Quitado (0 %)"
+            self.status_label.setText(f"Enviado a DAZ Studio: {file_path.name} — {state_label}")
+        else:
+            self.status_label.setText(f"Aplicado en DAZ Studio: {file_path.name}")
+        return True
+
+    def _quarantine_customization_files(
+        self, product_key: str, product_name: str, rels: list[str]
+    ) -> None:
+        if self.busy or self.lib is None or not rels:
+            return
+
+        def work():
+            dest, moved, errors = dm.quarantine_product_files(
+                self.lib, product_key, rels, label=f"{product_name}_personalizar"
+            )
+            refresh = _refresh_daz_content_library(self.lib, moved) if moved else ("closed", "")
+            restore_count = _personalizar_restore_count()
+            return dest, moved, errors, refresh, restore_count
+
+        def done(result):
+            _dest, moved, errors, refresh, restore_count = result
+            if moved:
+                self.customization_tab.clear_daz_applied_states(moved)
+            notes = [
+                f"Producto actualizado: {product_name}.",
+                "AssetDatabase, Productos y BASE se sincronizaron automáticamente.",
+                "Puedes deshacerlo al instante desde el botón «Restaurar…» en esta misma pestaña.",
+            ]
+            refresh_note = _content_library_refresh_note(refresh)
+            if refresh_note:
+                notes.append(refresh_note)
+            self._report_move(moved, errors, notes=notes)
+            self.customization_tab.set_restore_count(restore_count)
+            self.refresh_products(rescan_customization=True)
+
+        self.run_bg(work, done, f"Enviando {len(rels)} archivo(s) a cuarentena...")
+
+    def _open_personalizar_restore(self) -> None:
+        if self.busy or self.lib is None:
+            return
+        entries = dm.list_personalizar_quarantines()
+        self.customization_tab.set_restore_count(_personalizar_restore_count(entries))
+        if not entries:
+            self.info(
+                "Restaurar",
+                "No hay archivos enviados a cuarentena desde Personalizar.",
+            )
+            return
+        dialog = PersonalizarRestoreDialog(entries, library=self.lib, parent=self)
+        if (
+            dialog.exec() != QDialog.DialogCode.Accepted
+            or not dialog.selected_batches
+        ):
+            return
+        batches = list(dialog.selected_batches)
+        product_name = dialog.selected_product_name or (
+            str(dialog.selected_entry.get("product_name") or "")
+            if dialog.selected_entry
+            else "Producto"
+        )
+
+        def work():
+            restored: list[str] = []
+            skipped: list[str] = []
+            errors: list[tuple[str, str]] = []
+            for folder, rels in batches:
+                r_part, s_part, e_part = dm.restore_quarantine(
+                    self.lib, folder, only_rels=rels
+                )
+                restored.extend(r_part)
+                skipped.extend(s_part)
+                errors.extend(e_part)
+            refresh = _refresh_daz_content_library(self.lib, restored) if restored else ("closed", "")
+            restore_count = _personalizar_restore_count()
+            return restored, skipped, errors, refresh, restore_count
+
+        def done(result):
+            restored, skipped, errors, refresh, restore_count = result
+            message = f"Se restauraron {len(restored)} archivos de «{product_name}»."
+            if skipped:
+                message += f"\n{len(skipped)} ya existían en la librería y se dejaron en cuarentena."
+            if errors:
+                message += f"\n{len(errors)} no se pudieron restaurar (¿en uso?)."
+            message += (
+                "\n\nLos archivos se volvieron a vincular automáticamente al producto "
+                "en AssetDatabase, Productos y BASE."
+            )
+            refresh_note = _content_library_refresh_note(refresh)
+            if refresh_note:
+                message += f"\n{refresh_note}"
+            self.info("Restaurado", message, "warn" if errors else "info")
+            self.customization_tab.set_restore_count(restore_count)
+            self.refresh_products(rescan_customization=True)
+
+        self.run_bg(work, done, f"Restaurando archivos de «{product_name}»...")
+
     def refresh_products(self, rescan_customization: bool = False) -> None:
         if self.busy:
             self._products_refresh_pending = True
@@ -4265,6 +4770,7 @@ class DazManagerWindow(QMainWindow):
         def done(products):
             self.fill_tree(self.prod_tree, products)
             active = self.tabs.currentWidget() is self.customization_tab
+            self.customization_tab.set_restore_count(_personalizar_restore_count())
             self.customization_tab.set_products(
                 products, auto_scan=active, force_scan=rescan_customization
             )
@@ -4879,20 +5385,35 @@ class DazManagerWindow(QMainWindow):
             self.info("Cuarentena", "Elige una carpeta de la lista.")
             return
         folder = dm.QUARANTINE / key
+        had_personalizar_meta = (folder / dm.QUARANTINE_META_NAME).is_file()
 
         def work():
-            return dm.restore_quarantine(self.lib, folder)
+            restored, skipped, errors = dm.restore_quarantine(self.lib, folder)
+            refresh = _refresh_daz_content_library(self.lib, restored) if restored else ("closed", "")
+            return restored, skipped, errors, refresh
 
         def done(result):
-            restored, skipped, errors = result
+            restored, skipped, errors, refresh = result
             message = f"Se restauraron {len(restored)} archivos."
             if skipped:
                 message += f"\n{len(skipped)} ya existían en la librería y se dejaron en cuarentena."
             if errors:
                 message += f"\n{len(errors)} no se pudieron restaurar (¿en uso?)."
-            message += "\n\nConsejo: usa «Detección manual» para volver a registrarlos como producto."
+            if had_personalizar_meta:
+                message += (
+                    "\n\nLos archivos restaurados se volvieron a vincular automáticamente "
+                    "al producto en AssetDatabase, Productos y BASE."
+                )
+            else:
+                message += "\n\nConsejo: usa «Detección manual» para volver a registrarlos como producto."
+            refresh_note = _content_library_refresh_note(refresh)
+            if refresh_note:
+                message += f"\n{refresh_note}"
             self.info("Restaurado", message)
+            self.customization_tab.set_restore_count(_personalizar_restore_count())
             self.refresh_quarantine()
+            if had_personalizar_meta and restored:
+                self.refresh_products(rescan_customization=True)
 
         self.run_bg(work, done, "Restaurando...")
 
@@ -4912,8 +5433,13 @@ class DazManagerWindow(QMainWindow):
 
         def work():
             shutil.rmtree(dm.lp(folder), ignore_errors=True)
+            return _personalizar_restore_count()
 
-        self.run_bg(work, lambda _result: self.refresh_quarantine(), "Eliminando...")
+        def done(restore_count):
+            self.customization_tab.set_restore_count(restore_count)
+            self.refresh_quarantine()
+
+        self.run_bg(work, done, "Eliminando...")
 
     def closeEvent(self, event) -> None:
         if self.busy:
