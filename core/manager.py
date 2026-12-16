@@ -25,7 +25,6 @@ import re
 import shutil
 import stat
 import subprocess
-import sys
 import time
 import uuid
 import zipfile
@@ -634,38 +633,331 @@ def quarantine(lib, rels, label):
     return dest_root, moved, errors
 
 
-def restore_quarantine(lib, folder):
-    """Devuelve una carpeta de cuarentena a la librería. -> (restaurados, omitidos, errores)"""
+QUARANTINE_META_NAME = ".daz_manager_meta.json"
+
+
+def _rewrite_asset_manifest_dsx(record_dir, record):
+    """Mantiene Manifest.dsx sincronizado con los archivos activos de AssetDatabase."""
+    dsx_manifest = ET.Element("DAZInstallManifest", {"VERSION": "0.1"})
+    ET.SubElement(dsx_manifest, "GlobalID", {"VALUE": str(record.get("global_id") or "")})
+    for item in record.get("files", []):
+        if item.get("status") in ("installed", "replaced", "identical") and item.get("rel"):
+            ET.SubElement(dsx_manifest, "File", {
+                "TARGET": "Content", "ACTION": "Install", "VALUE": "Content/" + item["rel"],
+            })
+    ET.indent(dsx_manifest, space="  ")
+    temporary = record_dir / ".Manifest.dsx.tmp"
+    ET.ElementTree(dsx_manifest).write(
+        str(temporary), encoding="utf-8", xml_declaration=True
+    )
+    os.replace(lp(temporary), lp(record_dir / "Manifest.dsx"))
+
+
+def _unique_quarantine_dir(label):
+    ensure_dirs()
+    base_name = f"{stamp()}_{safe_name(label)}"
+    for attempt in range(100):
+        name = base_name if attempt == 0 else f"{base_name}_{attempt}"
+        candidate = QUARANTINE / name
+        if not candidate.exists():
+            return candidate
+    raise OSError("No se pudo crear una carpeta exclusiva en cuarentena.")
+
+
+def quarantine_product_files(lib, product_key, rels, label=None):
+    """Envía a cuarentena archivos concretos de un producto registrado y sincroniza registros.
+
+    Mantiene coherentes AssetDatabase (marcando los archivos como `quarantined`
+    con su estado previo), el JSON del producto y BASE, y guarda metadatos en la
+    carpeta de cuarentena para permitir una restauración completa.
+    """
+    products = load_products()
+    product = products.get(product_key)
+    if product is None:
+        raise InstallationTransactionError(f"No se encontró el producto registrado {product_key!r}.")
+
+    requested = []
+    seen = set()
+    for raw in rels:
+        rel = str(raw).replace("\\", "/").lstrip("/")
+        if not rel or rel.casefold() in seen:
+            continue
+        seen.add(rel.casefold())
+        requested.append(rel)
+    if not requested:
+        return None, [], []
+
+    product_files_by_fold = {
+        str(item).replace("\\", "/"): str(item)
+        for item in product.get("archivos", [])
+    }
+    product_files_fold_map = {k.casefold(): v for k, v in product_files_by_fold.items()}
+    not_owned = [rel for rel in requested if rel.casefold() not in product_files_fold_map]
+    if not_owned:
+        raise InstallationTransactionError(
+            "Hay rutas que no pertenecen al producto seleccionado: " + ", ".join(not_owned[:6])
+        )
+
+    canonical_rels = [product_files_fold_map[rel.casefold()] for rel in requested]
+    _ok, shared = split_shared(canonical_rels, products, exclude=(product_key,))
+    if shared:
+        raise InstallationTransactionError(
+            "No se pueden retirar archivos compartidos con otros productos: "
+            + ", ".join(sorted(shared)[:6])
+        )
+
+    installation_id = product.get("asset_record_id") or product.get("instalacion_id")
+    asset_record = _asset_record_for_installation(installation_id) if installation_id else None
+    if product.get("asset_record_id") and asset_record is None:
+        raise InstallationTransactionError(
+            "Falta el registro central AssetDatabase de este producto; no se retirarán archivos."
+        )
+
+    quarantine_label = label or f"{product.get('nombre') or product_key}_personalizar"
+    dest_root = _unique_quarantine_dir(quarantine_label)
+    moved, errors = [], []
+    for rel in canonical_rels:
+        src = target(lib, rel)
+        if not src or src.is_symlink() or not isfile(src):
+            continue
+        try:
+            move_file(src, dest_root / rel)
+            moved.append(rel)
+        except OSError as exc:
+            errors.append((rel, str(exc)))
+
+    if not moved:
+        if dest_root.exists():
+            shutil.rmtree(lp(dest_root), ignore_errors=True)
+        _add_pending([r for r, _e in errors])
+        return dest_root, moved, errors
+
+    prune_empty(lib, moved)
+    moved_fold = {rel.casefold() for rel in moved}
+    meta_files = {}
+
+    if asset_record is not None and installation_id:
+        record_dir = _asset_record_dir(installation_id)
+        for item in asset_record.get("files", []):
+            item_rel = item.get("rel")
+            if not item_rel or item_rel.casefold() not in moved_fold:
+                continue
+            prev_status = item.get("status", "installed")
+            if prev_status != "quarantined":
+                item["previous_status"] = prev_status
+            item["status"] = "quarantined"
+            meta_files[item_rel] = {"previous_status": item.get("previous_status", "installed")}
+        asset_record["updated_at"] = datetime.now().isoformat(timespec="seconds")
+        _atomic_write_json(record_dir / "metadata.json", asset_record)
+        _rewrite_asset_manifest_dsx(record_dir, asset_record)
+    else:
+        for rel in moved:
+            meta_files[rel] = {"previous_status": "installed"}
+
+    product_path = product.get("_path")
+    if product_path is not None:
+        updated_product = {k: v for k, v in product.items() if k != "_path"}
+        updated_product["archivos"] = [
+            item for item in updated_product.get("archivos", [])
+            if str(item).casefold() not in moved_fold
+        ]
+        updated_product.pop("tamano", None)
+        _atomic_write_json(product_path, updated_product)
+
+    base = load_baseline()
+    if base is not None:
+        save_baseline({k: v for k, v in base.items() if k.casefold() not in moved_fold})
+
+    meta = {
+        "schema": 1,
+        "origin": "personalizar",
+        "product_key": product_key,
+        "product_name": product.get("nombre") or product_key,
+        "installation_id": installation_id if asset_record is not None else None,
+        "created_at": datetime.now().isoformat(timespec="seconds"),
+        "files": meta_files,
+    }
+    _atomic_write_json(dest_root / QUARANTINE_META_NAME, meta)
+    _add_pending([r for r, _e in errors])
+    return dest_root, moved, errors
+
+
+def _relink_restored_personalizar_files(lib, meta, restored):
+    """Re-vincula a Productos, AssetDatabase y BASE los archivos restaurados de Personalizar."""
+    if not restored or not isinstance(meta, dict) or meta.get("origin") != "personalizar":
+        return
+    restored_fold = {rel.casefold(): rel for rel in restored}
+    meta_files_fold = {
+        str(k).casefold(): v for k, v in (meta.get("files") or {}).items()
+    }
+
+    product_key = meta.get("product_key")
+    if product_key:
+        products = load_products()
+        product = products.get(product_key)
+        if product is not None and product.get("_path") is not None:
+            existing = list(product.get("archivos", []))
+            existing_fold = {str(item).casefold() for item in existing}
+            added = False
+            for fold, rel in restored_fold.items():
+                if fold not in existing_fold:
+                    existing.append(rel)
+                    existing_fold.add(fold)
+                    added = True
+            if added:
+                updated = {k: v for k, v in product.items() if k != "_path"}
+                updated["archivos"] = sorted(existing)
+                updated.pop("tamano", None)
+                _atomic_write_json(product["_path"], updated)
+
+    installation_id = meta.get("installation_id")
+    if installation_id:
+        asset_record = _asset_record_for_installation(installation_id)
+        if asset_record is not None:
+            record_dir = _asset_record_dir(installation_id)
+            changed = False
+            for item in asset_record.get("files", []):
+                item_rel = item.get("rel")
+                if not item_rel or item_rel.casefold() not in restored_fold:
+                    continue
+                if item.get("status") == "quarantined":
+                    prev = (
+                        item.pop("previous_status", None)
+                        or (meta_files_fold.get(item_rel.casefold()) or {}).get("previous_status")
+                        or "installed"
+                    )
+                    item["status"] = prev
+                    changed = True
+            if changed:
+                asset_record["updated_at"] = datetime.now().isoformat(timespec="seconds")
+                _atomic_write_json(record_dir / "metadata.json", asset_record)
+                _rewrite_asset_manifest_dsx(record_dir, asset_record)
+
+    base = load_baseline()
+    if base is not None:
+        updated_base = dict(base)
+        for rel in restored:
+            dst = target(lib, rel)
+            if not dst or not isfile(dst):
+                continue
+            try:
+                st = os.stat(lp(dst))
+                updated_base[rel.casefold()] = (rel, st.st_size, st.st_mtime_ns)
+            except OSError:
+                continue
+        save_baseline(updated_base)
+
+
+def restore_quarantine(lib, folder, only_rels=None):
+    """Devuelve archivos de una carpeta de cuarentena a la librería.
+
+    Si `only_rels` se indica, solo restaura las rutas relativas coincidentes y
+    conserva el resto en cuarentena actualizando `.daz_manager_meta.json`.
+    -> (restaurados, omitidos, errores)
+    """
     restored, skipped, errors = [], [], []
-    top = lp(folder)
+    folder_path = Path(folder)
+    top = lp(folder_path)
+    meta = None
+    meta_path = folder_path / QUARANTINE_META_NAME
+    if meta_path.is_file():
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
+            meta = None
+
+    filter_fold = (
+        {str(rel).replace("\\", "/").lstrip("/").casefold() for rel in only_rels}
+        if only_rels is not None
+        else None
+    )
+    remaining_files = 0
     for root, _d, files in os.walk(top):
         for f in files:
             src = os.path.join(root, f)
             rel = os.path.relpath(src, top).replace("\\", "/")
+            if rel == QUARANTINE_META_NAME:
+                continue
+            if filter_fold is not None and rel.casefold() not in filter_fold:
+                remaining_files += 1
+                continue
             dst = Path(lib) / rel
             if isfile(dst):
                 skipped.append(rel)
+                remaining_files += 1
                 continue
             try:
                 move_file(src, dst)
                 restored.append(rel)
             except OSError as e:
                 errors.append((rel, str(e)))
-    if not skipped and not errors:
+                remaining_files += 1
+
+    if restored and meta is not None:
+        _relink_restored_personalizar_files(lib, meta, restored)
+
+    if remaining_files == 0 and not skipped and not errors:
         shutil.rmtree(top, ignore_errors=True)
+    elif restored:
+        prune_empty(folder_path, restored)
+        if meta is not None and isinstance(meta.get("files"), dict):
+            restored_fold = {rel.casefold() for rel in restored}
+            meta["files"] = {
+                k: v for k, v in meta["files"].items()
+                if str(k).casefold() not in restored_fold
+            }
+            _atomic_write_json(meta_path, meta)
+
     return restored, skipped, errors
 
 
 def dir_stats(folder):
     count = size = 0
-    for root, _d, files in os.walk(lp(folder)):
+    top = lp(folder)
+    for root, _d, files in os.walk(top):
         for f in files:
+            full = os.path.join(root, f)
+            if os.path.relpath(full, top).replace("\\", "/") == QUARANTINE_META_NAME:
+                continue
             count += 1
             try:
-                size += os.path.getsize(os.path.join(root, f))
+                size += os.path.getsize(full)
             except OSError:
                 pass
     return count, size
+
+
+def list_personalizar_quarantines():
+    """Lista carpetas de cuarentena creadas desde Personalizar (más recientes primero)."""
+    items = []
+    if not QUARANTINE.is_dir():
+        return items
+    for folder in sorted(QUARANTINE.iterdir(), key=lambda p: p.name, reverse=True):
+        if not folder.is_dir():
+            continue
+        meta_path = folder / QUARANTINE_META_NAME
+        if not meta_path.is_file():
+            continue
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
+            continue
+        if meta.get("origin") != "personalizar":
+            continue
+        count, size = dir_stats(folder)
+        if count <= 0:
+            continue
+        items.append({
+            "folder_name": folder.name,
+            "folder": folder,
+            "product_key": str(meta.get("product_key") or ""),
+            "product_name": str(meta.get("product_name") or folder.name),
+            "created_at": str(meta.get("created_at") or ""),
+            "count": count,
+            "size": size,
+            "files": sorted((meta.get("files") or {}).keys(), key=str.casefold),
+        })
+    return items
 
 
 def _zip_fix_name(info):

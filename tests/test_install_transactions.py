@@ -929,6 +929,86 @@ class InstallationTransactionTests(unittest.TestCase):
         self.assertTrue((self.library / "People/Test/Protected.duf").is_file())
         self.assertFalse(any(dm.QUARANTINE.iterdir()))
 
+    def test_quarantine_product_files_and_restore_keep_asset_database_and_base_in_sync(self) -> None:
+        archive = self.make_zip({
+            "People/Test/Keep.duf": b'{"asset_info":{"id":"/People/Test/Keep.duf"}}',
+            "People/Test/Remove.duf": b'{"asset_info":{"id":"/People/Test/Remove.duf"}}',
+            "People/Test/Remove.duf.png": b"thumb-bytes",
+        })
+        result = self.install(
+            archive,
+            [
+                ("People/Test/Keep.duf", "People/Test/Keep.duf", "new"),
+                ("People/Test/Remove.duf", "People/Test/Remove.duf", "new"),
+                ("People/Test/Remove.duf.png", "People/Test/Remove.duf.png", "new"),
+            ],
+        )
+        product_key = result["nombre"]
+        installation_id = result["instalacion_id"]
+        dm.accept_product(self.library, product_key)
+        dm.save_baseline(dm.scan(self.library))
+
+        dest, moved, errors = dm.quarantine_product_files(
+            self.library,
+            product_key,
+            ["People/Test/Remove.duf", "People/Test/Remove.duf.png"],
+        )
+        self.assertEqual(errors, [])
+        self.assertEqual(set(moved), {"People/Test/Remove.duf", "People/Test/Remove.duf.png"})
+        self.assertFalse((self.library / "People/Test/Remove.duf").exists())
+        self.assertFalse((self.library / "People/Test/Remove.duf.png").exists())
+        self.assertTrue((self.library / "People/Test/Keep.duf").is_file())
+        self.assertEqual(dm.dir_stats(dest)[0], 2)
+        personalizar_entries = dm.list_personalizar_quarantines()
+        self.assertEqual(len(personalizar_entries), 1)
+        self.assertEqual(personalizar_entries[0]["folder_name"], dest.name)
+        self.assertEqual(personalizar_entries[0]["count"], 2)
+
+        product_after = dm.load_products()[product_key]
+        self.assertEqual(product_after["archivos"], ["People/Test/Keep.duf"])
+        record_after = dm._load_asset_records()[installation_id]
+        status_by_rel = {item["rel"]: item["status"] for item in record_after["files"]}
+        self.assertEqual(status_by_rel["People/Test/Keep.duf"], "installed")
+        self.assertEqual(status_by_rel["People/Test/Remove.duf"], "quarantined")
+        self.assertEqual(status_by_rel["People/Test/Remove.duf.png"], "quarantined")
+        self.assertNotIn("people/test/remove.duf", dm.load_baseline())
+        self.assertNotIn("people/test/remove.duf", dm.asset_database_path_owners())
+
+        restored_part, skipped_part, err_part = dm.restore_quarantine(
+            self.library, dest, only_rels=["People/Test/Remove.duf"]
+        )
+        self.assertEqual(skipped_part, [])
+        self.assertEqual(err_part, [])
+        self.assertEqual(restored_part, ["People/Test/Remove.duf"])
+        self.assertTrue((self.library / "People/Test/Remove.duf").is_file())
+        self.assertFalse((self.library / "People/Test/Remove.duf.png").exists())
+        self.assertTrue(dest.is_dir())
+        self.assertEqual(dm.dir_stats(dest)[0], 1)
+        remaining_entries = dm.list_personalizar_quarantines()
+        self.assertEqual(len(remaining_entries), 1)
+        self.assertEqual(remaining_entries[0]["files"], ["People/Test/Remove.duf.png"])
+
+        restored, skipped, restore_errors = dm.restore_quarantine(self.library, dest)
+        self.assertEqual(skipped, [])
+        self.assertEqual(restore_errors, [])
+        self.assertEqual(restored, ["People/Test/Remove.duf.png"])
+        self.assertTrue((self.library / "People/Test/Remove.duf").is_file())
+        self.assertTrue((self.library / "People/Test/Remove.duf.png").is_file())
+        self.assertFalse((self.library / dm.QUARANTINE_META_NAME).exists())
+        self.assertFalse(dest.exists())
+
+        product_restored = dm.load_products()[product_key]
+        self.assertEqual(
+            set(product_restored["archivos"]),
+            {"People/Test/Keep.duf", "People/Test/Remove.duf", "People/Test/Remove.duf.png"},
+        )
+        record_restored = dm._load_asset_records()[installation_id]
+        restored_status = {item["rel"]: item["status"] for item in record_restored["files"]}
+        self.assertEqual(restored_status["People/Test/Remove.duf"], "installed")
+        self.assertIn("people/test/remove.duf", dm.load_baseline())
+        self.assertIn("people/test/remove.duf", dm.asset_database_path_owners())
+        self.assertEqual(dm.list_personalizar_quarantines(), [])
+
 
 if __name__ == "__main__":
     unittest.main()
